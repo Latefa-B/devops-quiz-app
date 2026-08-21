@@ -1,7 +1,8 @@
 name: Build and Deploy Quiz App
 
 on:
-  push: { branches: [latefa-branch] }
+  push:
+    branches: [latefa-branch]
   workflow_dispatch:
 
 permissions:
@@ -9,8 +10,8 @@ permissions:
   contents: read
 
 env:
-  AWS_REGION:       ${{ secrets.AWS_REGION }}
-  AWS_ACCOUNT_ID:   ${{ secrets.AWS_ACCOUNT_ID }}
+  AWS_REGION: ${{ secrets.AWS_REGION }}
+  AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
   EKS_CLUSTER_NAME: ${{ secrets.EKS_CLUSTER_NAME }}
 
 jobs:
@@ -18,8 +19,17 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
+
+      # ------------------------------------------------------------
+      # Checkout
+      # ------------------------------------------------------------
+
       - name: Checkout code
         uses: actions/checkout@v4
+
+      # ------------------------------------------------------------
+      # AWS credentials
+      # ------------------------------------------------------------
 
       - name: Configure AWS credentials (OIDC)
         uses: aws-actions/configure-aws-credentials@v4
@@ -27,15 +37,25 @@ jobs:
           role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
+      # ------------------------------------------------------------
+      # ECR
+      # ------------------------------------------------------------
+
       - name: Login to Amazon ECR
         id: login-ecr
         uses: aws-actions/amazon-ecr-login@v2
 
+      # ------------------------------------------------------------
+      # Backend image
+      # ------------------------------------------------------------
+
       - name: Build and push backend image
         env:
           ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
-          IMAGE_TAG:    ${{ github.sha }}
+          IMAGE_TAG: ${{ github.sha }}
         run: |
+          set -e
+
           docker build \
             -t $ECR_REGISTRY/quiz-app/backend:$IMAGE_TAG \
             -t $ECR_REGISTRY/quiz-app/backend:latest \
@@ -44,11 +64,17 @@ jobs:
           docker push $ECR_REGISTRY/quiz-app/backend:$IMAGE_TAG
           docker push $ECR_REGISTRY/quiz-app/backend:latest
 
+      # ------------------------------------------------------------
+      # Frontend image
+      # ------------------------------------------------------------
+
       - name: Build and push frontend image
         env:
           ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
-          IMAGE_TAG:    ${{ github.sha }}
+          IMAGE_TAG: ${{ github.sha }}
         run: |
+          set -e
+
           docker build \
             -t $ECR_REGISTRY/quiz-app/frontend:$IMAGE_TAG \
             -t $ECR_REGISTRY/quiz-app/frontend:latest \
@@ -57,25 +83,53 @@ jobs:
           docker push $ECR_REGISTRY/quiz-app/frontend:$IMAGE_TAG
           docker push $ECR_REGISTRY/quiz-app/frontend:latest
 
+      # ------------------------------------------------------------
+      # kubectl
+      # ------------------------------------------------------------
+
       - name: Install kubectl
         uses: azure/setup-kubectl@v3
         with:
           version: 'v1.29.0'
 
+      # ------------------------------------------------------------
+      # EKS
+      # ------------------------------------------------------------
+
       - name: Configure kubectl for EKS
         run: |
+          set -e
+
           aws eks update-kubeconfig \
             --name ${{ env.EKS_CLUSTER_NAME }} \
             --region ${{ env.AWS_REGION }}
 
       # ------------------------------------------------------------
-      # AWS Load Balancer Controller
+      # Verify cluster
       # ------------------------------------------------------------
-      # The controller is cluster infrastructure. It should not be
-      # upgraded on every application deployment.
+
+      - name: Verify Kubernetes cluster
+        run: |
+          set -e
+
+          echo "=============================================="
+          echo "Kubernetes cluster"
+          echo "=============================================="
+
+          kubectl cluster-info
+
+          echo "=== Nodes ==="
+          kubectl get nodes
+
+      # ------------------------------------------------------------
+      # AWS Load Balancer Controller
       #
-      # It is already installed in this cluster, so we only verify
-      # that Helm and Kubernetes see it as healthy.
+      # IMPORTANT:
+      # This controller is cluster infrastructure.
+      # DO NOT helm upgrade it during every application deployment.
+      #
+      # It is already installed and healthy in the EKS cluster.
+      # We only verify it here.
       # ------------------------------------------------------------
 
       - name: Verify AWS Load Balancer Controller
@@ -86,14 +140,9 @@ jobs:
           echo "AWS Load Balancer Controller"
           echo "=============================================="
 
-          echo "=== Helm status ==="
+          echo "=== Helm release ==="
           helm status aws-load-balancer-controller \
             -n kube-system
-
-          echo "=== Helm values ==="
-          helm get values aws-load-balancer-controller \
-            -n kube-system \
-            --all
 
           echo "=== Controller deployment ==="
           kubectl get deployment aws-load-balancer-controller \
@@ -104,19 +153,22 @@ jobs:
             -n kube-system \
             -l app.kubernetes.io/name=aws-load-balancer-controller
 
+          echo "=== Waiting for controller ==="
+          kubectl rollout status deployment/aws-load-balancer-controller \
+            -n kube-system \
+            --timeout=2m
+
+          echo "=== Controller ServiceAccount ==="
+          kubectl get serviceaccount aws-load-balancer-controller \
+            -n kube-system
+
           echo "=== Controller arguments ==="
           kubectl get deployment aws-load-balancer-controller \
             -n kube-system \
             -o jsonpath='{.spec.template.spec.containers[0].args}'
 
           echo
-          echo "=== ServiceAccount ==="
-          kubectl get serviceaccount aws-load-balancer-controller \
-            -n kube-system \
-            -o yaml
-
-          echo
-          echo "AWS Load Balancer Controller verification complete."
+          echo "AWS Load Balancer Controller is READY."
 
       # ------------------------------------------------------------
       # cert-manager
@@ -147,27 +199,34 @@ jobs:
             -n cert-manager
 
       # ------------------------------------------------------------
-      # Application deployment
+      # Deploy Kubernetes manifests
       # ------------------------------------------------------------
 
       - name: Deploy Kubernetes manifests
         env:
           ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
-          IMAGE_TAG:    ${{ github.sha }}
+          IMAGE_TAG: ${{ github.sha }}
         run: |
           set -e
+
+          echo "=============================================="
+          echo "Deploying Quiz App"
+          echo "=============================================="
 
           sed -i "s|YOUR-ACCOUNT-ID|${{ env.AWS_ACCOUNT_ID }}|g" k8s/*.yaml
           sed -i "s|YOUR-IRSA-ROLE-ARN|${{ secrets.BACKEND_IRSA_ROLE_ARN }}|g" k8s/*.yaml
           sed -i "s|YOUR-RDS-ENDPOINT|${{ secrets.RDS_ENDPOINT }}|g" k8s/*.yaml
 
           kubectl apply -f k8s/namespace.yaml
+
           kubectl apply -f k8s/serviceaccount.yaml
 
           kubectl apply -f k8s/backend-deployment.yaml
+
           kubectl apply -f k8s/frontend-deployment.yaml
 
           kubectl apply -f k8s/cert-manager.yaml
+
           kubectl apply -f k8s/ingress.yaml
 
           kubectl set image deployment/backend \
@@ -183,11 +242,12 @@ jobs:
       # ------------------------------------------------------------
 
       - name: Run database migration Job
-        env:
-          IMAGE_TAG:    ${{ github.sha }}
-          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
         run: |
           set -e
+
+          echo "=============================================="
+          echo "Running database migration"
+          echo "=============================================="
 
           sed -i "s|YOUR-ACCOUNT-ID|${{ env.AWS_ACCOUNT_ID }}|g" k8s/migration-job.yaml
 
@@ -203,6 +263,8 @@ jobs:
             -n quiz \
             --timeout=3m
 
+          echo "Database migration completed."
+
       # ------------------------------------------------------------
       # Wait for application
       # ------------------------------------------------------------
@@ -210,6 +272,10 @@ jobs:
       - name: Wait for deployments to be ready
         run: |
           set -e
+
+          echo "=============================================="
+          echo "Waiting for application deployments"
+          echo "=============================================="
 
           kubectl rollout status deployment/backend \
             -n quiz \
@@ -219,13 +285,16 @@ jobs:
             -n quiz \
             --timeout=5m
 
+          echo "Backend and frontend are READY."
+
       # ------------------------------------------------------------
       # Print application URL
       # ------------------------------------------------------------
 
       - name: Print app URL
         run: |
-          echo '================================================'
+          echo "================================================"
+          echo "Quiz App"
 
           kubectl wait \
             --for=jsonpath=.status.loadBalancer.ingress \
@@ -242,5 +311,4 @@ jobs:
             2>/dev/null || echo 'pending')
 
           echo "Quiz App: https://$EXTERNAL"
-
-          echo '================================================'
+          echo "================================================"
