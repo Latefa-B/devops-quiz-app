@@ -1,0 +1,20 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: db-migration
+  namespace: quiz
+  annotations:
+    # Automatically delete Job after 1 hour
+    ttlSecondsAfterFinished: "3600"
+spec:
+  backoffLimit: 3
+  template:
+    spec:
+      serviceAccountName: backend
+      restartPolicy: OnFailure
+      containers:
+        - name: migrate
+          image: 694862618269.dkr.ecr.us-east-1.amazonaws.com/quiz-app/backend:latest
+          command: ["python", "-c", "from app import create_app, db; from migrations.seed_data import seed; app=create_app();\n with app.app_context(): db.create_all(); seed()"]
+          envFrom:
+            - configMapRef: { name: backend-config }

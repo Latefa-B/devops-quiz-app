@@ -1,0 +1,136 @@
+name: Build and Deploy Quiz App
+
+on:
+  push: { branches: [main] }
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION:       ${{ secrets.AWS_REGION }}
+  AWS_ACCOUNT_ID:   ${{ secrets.AWS_ACCOUNT_ID }}
+  EKS_CLUSTER_NAME: ${{ secrets.EKS_CLUSTER_NAME }}
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    steps:
+
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push backend image
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG:    ${{ github.sha }}
+        run: |
+          docker build \
+            -t $ECR_REGISTRY/quiz-app/backend:$IMAGE_TAG \
+            -t $ECR_REGISTRY/quiz-app/backend:latest \
+            ./backend
+          docker push $ECR_REGISTRY/quiz-app/backend:$IMAGE_TAG
+          docker push $ECR_REGISTRY/quiz-app/backend:latest
+
+      - name: Build and push frontend image
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG:    ${{ github.sha }}
+        run: |
+          docker build \
+            -t $ECR_REGISTRY/quiz-app/frontend:$IMAGE_TAG \
+            -t $ECR_REGISTRY/quiz-app/frontend:latest \
+            ./frontend
+          docker push $ECR_REGISTRY/quiz-app/frontend:$IMAGE_TAG
+          docker push $ECR_REGISTRY/quiz-app/frontend:latest
+
+      - name: Install kubectl
+        uses: azure/setup-kubectl@v3
+        with: { version: 'v1.29.0' }
+
+      - name: Configure kubectl for EKS
+        run: |
+          aws eks update-kubeconfig \
+            --name ${{ env.EKS_CLUSTER_NAME }} \
+            --region ${{ env.AWS_REGION }}
+
+      - name: Install AWS Load Balancer Controller
+        run: |
+          helm repo add eks https://aws.github.io/eks-charts
+          helm repo update
+          helm upgrade --install aws-load-balancer-controller eks/aws-load-balancer-controller \
+            --namespace kube-system \
+            --set clusterName=${{ env.EKS_CLUSTER_NAME }} \
+            --set serviceAccount.create=false \
+            --set serviceAccount.name=aws-load-balancer-controller \
+            --wait --timeout=5m
+
+      - name: Install cert-manager
+        run: |
+          helm repo add jetstack https://charts.jetstack.io
+          helm repo update
+          helm upgrade --install cert-manager jetstack/cert-manager \
+            --namespace cert-manager \
+            --create-namespace \
+            --set installCRDs=true \
+            --wait --timeout=5m
+
+      - name: Deploy Kubernetes manifests
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG:    ${{ github.sha }}
+        run: |
+          sed -i "s|YOUR-ACCOUNT-ID|${{ env.AWS_ACCOUNT_ID }}|g" k8s/*.yaml
+          sed -i "s|YOUR-IRSA-ROLE-ARN|${{ secrets.BACKEND_IRSA_ROLE_ARN }}|g" k8s/*.yaml
+          sed -i "s|YOUR-RDS-ENDPOINT|${{ secrets.RDS_ENDPOINT }}|g" k8s/*.yaml
+
+          kubectl apply -f k8s/namespace.yaml
+          kubectl apply -f k8s/serviceaccount.yaml
+          kubectl apply -f k8s/backend-deployment.yaml
+          kubectl apply -f k8s/frontend-deployment.yaml
+          kubectl apply -f k8s/cert-manager.yaml
+          kubectl apply -f k8s/ingress.yaml
+
+          kubectl set image deployment/backend \
+            backend=$ECR_REGISTRY/quiz-app/backend:$IMAGE_TAG -n quiz
+          kubectl set image deployment/frontend \
+            frontend=$ECR_REGISTRY/quiz-app/frontend:$IMAGE_TAG -n quiz
+
+      - name: Run database migration Job
+        env:
+          IMAGE_TAG: ${{ github.sha }}
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+        run: |
+          sed -i "s|YOUR-ACCOUNT-ID|${{ env.AWS_ACCOUNT_ID }}|g" k8s/migration-job.yaml
+          # Delete previous job if exists
+          kubectl delete job db-migration -n quiz --ignore-not-found
+          kubectl apply -f k8s/migration-job.yaml
+          # Wait for migration to complete
+          kubectl wait --for=condition=complete job/db-migration -n quiz --timeout=3m
+
+      - name: Wait for deployments to be ready
+        run: |
+          kubectl rollout status deployment/backend  -n quiz --timeout=5m
+          kubectl rollout status deployment/frontend -n quiz --timeout=5m
+
+      - name: Print app URL
+        run: |
+          echo '================================================'
+          kubectl wait --for=jsonpath=.status.loadBalancer.ingress \
+            ingress/quiz-app-ingress -n quiz --timeout=3m || true
+          kubectl get ingress quiz-app-ingress -n quiz
+          EXTERNAL=$(kubectl get ingress quiz-app-ingress -n quiz \
+            -o jsonpath='{.status.loadBalancer.ingress[0].hostname}' 2>/dev/null || echo 'pending')
+          echo "Quiz App: https://$EXTERNAL"
+          echo '================================================'

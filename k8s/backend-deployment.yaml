@@ -1,0 +1,50 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: backend-config
+  namespace: quiz
+data:
+  DB_HOST:       quiz-app-db.c1qkikkoozqc.us-east-1.rds.amazonaws.com:5432
+  DB_PORT:       "5432"
+  DB_NAME:       quizdb
+  DB_USER:       quizapp
+  DB_SECRET_NAME: quiz-app/db-credentials
+  AWS_REGION:    us-east-1
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: backend
+  namespace: quiz
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: backend }
+  template:
+    metadata:
+      labels: { app: backend }
+    spec:
+      serviceAccountName: backend  # <-- uses the IRSA service account
+      containers:
+        - name: backend
+          image: 694862618269.dkr.ecr.us-east-1.amazonaws.com/quiz-app/backend:latest
+          ports: [{ containerPort: 5000 }]
+          envFrom:
+            - configMapRef: { name: backend-config }
+          readinessProbe:
+            httpGet: { path: /api/quiz/categories, port: 5000 }
+            initialDelaySeconds: 15
+            periodSeconds: 10
+          resources:
+            requests: { memory: "128Mi", cpu: "100m" }
+            limits:   { memory: "256Mi", cpu: "300m" }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: backend
+  namespace: quiz
+spec:
+  selector: { app: backend }
+  ports: [{ port: 5000, targetPort: 5000 }]
+  type: ClusterIP
