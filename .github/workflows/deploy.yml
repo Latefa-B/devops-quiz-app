@@ -72,6 +72,8 @@ jobs:
           helm upgrade --install aws-load-balancer-controller eks/aws-load-balancer-controller \
             --namespace kube-system \
             --set clusterName=${{ env.EKS_CLUSTER_NAME }} \
+            --set vpcId=vpc-0d62ac36db30dbd80 \
+            --set region=${{ env.AWS_REGION }} \
             --set serviceAccount.create=false \
             --set serviceAccount.name=aws-load-balancer-controller \
             --wait --timeout=5m
