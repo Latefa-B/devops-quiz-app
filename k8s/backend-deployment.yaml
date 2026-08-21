@@ -4,7 +4,7 @@ metadata:
   name: backend-config
   namespace: quiz
 data:
-  DB_HOST:       quiz-app-db.c1qkikkoozqc.us-east-1.rds.amazonaws.com:5432
+  DB_HOST:       quiz-app-db.c1qkikkoozqc.us-east-1.rds.amazonaws.com
   DB_PORT:       "5432"
   DB_NAME:       quizdb
   DB_USER:       quizapp
