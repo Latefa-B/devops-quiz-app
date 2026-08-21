@@ -308,7 +308,7 @@ jobs:
             --for=condition=complete \
             job/db-migration \
             -n quiz \
-            --timeout=3m
+            --timeout=10m
 
           echo "Database migration completed."
 
