@@ -16,8 +16,8 @@ env:
 jobs:
   build-and-deploy:
     runs-on: ubuntu-latest
-    steps:
 
+    steps:
       - name: Checkout code
         uses: actions/checkout@v4
 
@@ -40,6 +40,7 @@ jobs:
             -t $ECR_REGISTRY/quiz-app/backend:$IMAGE_TAG \
             -t $ECR_REGISTRY/quiz-app/backend:latest \
             ./backend
+
           docker push $ECR_REGISTRY/quiz-app/backend:$IMAGE_TAG
           docker push $ECR_REGISTRY/quiz-app/backend:latest
 
@@ -52,12 +53,14 @@ jobs:
             -t $ECR_REGISTRY/quiz-app/frontend:$IMAGE_TAG \
             -t $ECR_REGISTRY/quiz-app/frontend:latest \
             ./frontend
+
           docker push $ECR_REGISTRY/quiz-app/frontend:$IMAGE_TAG
           docker push $ECR_REGISTRY/quiz-app/frontend:latest
 
       - name: Install kubectl
         uses: azure/setup-kubectl@v3
-        with: { version: 'v1.29.0' }
+        with:
+          version: 'v1.29.0'
 
       - name: Configure kubectl for EKS
         run: |
@@ -65,86 +68,179 @@ jobs:
             --name ${{ env.EKS_CLUSTER_NAME }} \
             --region ${{ env.AWS_REGION }}
 
-      - name: Install AWS Load Balancer Controller
-        run: |
-          helm repo add eks https://aws.github.io/eks-charts
-          helm repo update
-          helm upgrade --install aws-load-balancer-controller eks/aws-load-balancer-controller \
-            --namespace kube-system \
-            --set clusterName=${{ env.EKS_CLUSTER_NAME }} \
-            --set vpcId=vpc-0d62ac36db30dbd80 \
-            --set region=${{ env.AWS_REGION }} \
-            --set serviceAccount.create=false \
-            --set serviceAccount.name=aws-load-balancer-controller \
-   
+      # ------------------------------------------------------------
+      # AWS Load Balancer Controller
+      # ------------------------------------------------------------
+      # The controller is cluster infrastructure. It should not be
+      # upgraded on every application deployment.
+      #
+      # It is already installed in this cluster, so we only verify
+      # that Helm and Kubernetes see it as healthy.
+      # ------------------------------------------------------------
 
-      - name: Install cert-manager
+      - name: Verify AWS Load Balancer Controller
         run: |
-          helm repo add jetstack https://charts.jetstack.io
-          helm repo update
-          helm upgrade --install cert-manager jetstack/cert-manager \
-            --namespace cert-manager \
-            --create-namespace \
-            --set installCRDs=true \
-            --wait --timeout=5m
-          echo "=== Helm values actually applied ==="
-          helm get values aws-load-balancer-controller \
+          set -e
+
+          echo "=============================================="
+          echo "AWS Load Balancer Controller"
+          echo "=============================================="
+
+          echo "=== Helm status ==="
+          helm status aws-load-balancer-controller \
             -n kube-system
 
-          echo "=== Controller status ==="
-          kubectl get pods \
+          echo "=== Helm values ==="
+          helm get values aws-load-balancer-controller \
             -n kube-system \
-            -l app.kubernetes.io/name=aws-load-balancer-controller
+            --all
 
           echo "=== Controller deployment ==="
           kubectl get deployment aws-load-balancer-controller \
             -n kube-system
+
+          echo "=== Controller pods ==="
+          kubectl get pods \
+            -n kube-system \
+            -l app.kubernetes.io/name=aws-load-balancer-controller
+
+          echo "=== Controller arguments ==="
+          kubectl get deployment aws-load-balancer-controller \
+            -n kube-system \
+            -o jsonpath='{.spec.template.spec.containers[0].args}'
+
+          echo
+          echo "=== ServiceAccount ==="
+          kubectl get serviceaccount aws-load-balancer-controller \
+            -n kube-system \
+            -o yaml
+
+          echo
+          echo "AWS Load Balancer Controller verification complete."
+
+      # ------------------------------------------------------------
+      # cert-manager
+      # ------------------------------------------------------------
+
+      - name: Install cert-manager
+        run: |
+          set -e
+
+          helm repo add jetstack https://charts.jetstack.io
+          helm repo update
+
+          helm upgrade --install cert-manager jetstack/cert-manager \
+            --namespace cert-manager \
+            --create-namespace \
+            --set installCRDs=true \
+            --wait \
+            --timeout=5m
+
+          echo "=== cert-manager status ==="
+
+          helm status cert-manager \
+            -n cert-manager
+
+          echo "=== cert-manager pods ==="
+
+          kubectl get pods \
+            -n cert-manager
+
+      # ------------------------------------------------------------
+      # Application deployment
+      # ------------------------------------------------------------
 
       - name: Deploy Kubernetes manifests
         env:
           ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
           IMAGE_TAG:    ${{ github.sha }}
         run: |
+          set -e
+
           sed -i "s|YOUR-ACCOUNT-ID|${{ env.AWS_ACCOUNT_ID }}|g" k8s/*.yaml
           sed -i "s|YOUR-IRSA-ROLE-ARN|${{ secrets.BACKEND_IRSA_ROLE_ARN }}|g" k8s/*.yaml
           sed -i "s|YOUR-RDS-ENDPOINT|${{ secrets.RDS_ENDPOINT }}|g" k8s/*.yaml
 
           kubectl apply -f k8s/namespace.yaml
           kubectl apply -f k8s/serviceaccount.yaml
+
           kubectl apply -f k8s/backend-deployment.yaml
           kubectl apply -f k8s/frontend-deployment.yaml
+
           kubectl apply -f k8s/cert-manager.yaml
           kubectl apply -f k8s/ingress.yaml
 
           kubectl set image deployment/backend \
-            backend=$ECR_REGISTRY/quiz-app/backend:$IMAGE_TAG -n quiz
+            backend=$ECR_REGISTRY/quiz-app/backend:$IMAGE_TAG \
+            -n quiz
+
           kubectl set image deployment/frontend \
-            frontend=$ECR_REGISTRY/quiz-app/frontend:$IMAGE_TAG -n quiz
+            frontend=$ECR_REGISTRY/quiz-app/frontend:$IMAGE_TAG \
+            -n quiz
+
+      # ------------------------------------------------------------
+      # Database migration
+      # ------------------------------------------------------------
 
       - name: Run database migration Job
         env:
-          IMAGE_TAG: ${{ github.sha }}
+          IMAGE_TAG:    ${{ github.sha }}
           ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
         run: |
+          set -e
+
           sed -i "s|YOUR-ACCOUNT-ID|${{ env.AWS_ACCOUNT_ID }}|g" k8s/migration-job.yaml
-          # Delete previous job if exists
-          kubectl delete job db-migration -n quiz --ignore-not-found
+
+          kubectl delete job db-migration \
+            -n quiz \
+            --ignore-not-found
+
           kubectl apply -f k8s/migration-job.yaml
-          # Wait for migration to complete
-          kubectl wait --for=condition=complete job/db-migration -n quiz --timeout=3m
+
+          kubectl wait \
+            --for=condition=complete \
+            job/db-migration \
+            -n quiz \
+            --timeout=3m
+
+      # ------------------------------------------------------------
+      # Wait for application
+      # ------------------------------------------------------------
 
       - name: Wait for deployments to be ready
         run: |
-          kubectl rollout status deployment/backend  -n quiz --timeout=5m
-          kubectl rollout status deployment/frontend -n quiz --timeout=5m
+          set -e
+
+          kubectl rollout status deployment/backend \
+            -n quiz \
+            --timeout=5m
+
+          kubectl rollout status deployment/frontend \
+            -n quiz \
+            --timeout=5m
+
+      # ------------------------------------------------------------
+      # Print application URL
+      # ------------------------------------------------------------
 
       - name: Print app URL
         run: |
           echo '================================================'
-          kubectl wait --for=jsonpath=.status.loadBalancer.ingress \
-            ingress/quiz-app-ingress -n quiz --timeout=3m || true
-          kubectl get ingress quiz-app-ingress -n quiz
-          EXTERNAL=$(kubectl get ingress quiz-app-ingress -n quiz \
-            -o jsonpath='{.status.loadBalancer.ingress[0].hostname}' 2>/dev/null || echo 'pending')
+
+          kubectl wait \
+            --for=jsonpath=.status.loadBalancer.ingress \
+            ingress/quiz-app-ingress \
+            -n quiz \
+            --timeout=3m || true
+
+          kubectl get ingress quiz-app-ingress \
+            -n quiz
+
+          EXTERNAL=$(kubectl get ingress quiz-app-ingress \
+            -n quiz \
+            -o jsonpath='{.status.loadBalancer.ingress[0].hostname}' \
+            2>/dev/null || echo 'pending')
+
           echo "Quiz App: https://$EXTERNAL"
+
           echo '================================================'
