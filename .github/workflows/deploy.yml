@@ -76,7 +76,7 @@ jobs:
             --set region=${{ env.AWS_REGION }} \
             --set serviceAccount.create=false \
             --set serviceAccount.name=aws-load-balancer-controller \
-            --wait --timeout=5m
+            --timeout=5m
 
       - name: Install cert-manager
         run: |
