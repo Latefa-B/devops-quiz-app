@@ -28,6 +28,52 @@ jobs:
         uses: actions/checkout@v4
 
       # ------------------------------------------------------------
+      # DEBUG - prove exactly what GitHub checked out
+      # ------------------------------------------------------------
+
+      - name: Verify workflow version
+        run: |
+          set -e
+
+          echo "=============================================="
+          echo "WORKFLOW VERSION CHECK"
+          echo "=============================================="
+
+          echo "GitHub SHA:"
+          echo "${GITHUB_SHA}"
+
+          echo
+          echo "Git commit:"
+          git log -1 --oneline
+
+          echo
+          echo "Branch/ref:"
+          echo "${GITHUB_REF}"
+
+          echo
+          echo "Workflow file:"
+          sed -n '1,240p' .github/workflows/deploy.yml
+
+          echo
+          echo "=============================================="
+          echo "SEARCHING FOR AWS LOAD BALANCER HELM COMMANDS"
+          echo "=============================================="
+
+          if grep -RniE \
+            "helm[[:space:]]+(repo[[:space:]]+add[[:space:]]+eks|upgrade.*aws-load-balancer-controller|install.*aws-load-balancer-controller)" \
+            .github/workflows; then
+
+            echo
+            echo "ERROR: An AWS Load Balancer Controller Helm command still exists."
+            echo "The workflow must NOT upgrade the controller."
+            exit 1
+          fi
+
+          echo
+          echo "SUCCESS: No AWS Load Balancer Controller Helm upgrade exists."
+          echo "=============================================="
+
+      # ------------------------------------------------------------
       # AWS credentials
       # ------------------------------------------------------------
 
@@ -125,11 +171,9 @@ jobs:
       # AWS Load Balancer Controller
       #
       # IMPORTANT:
-      # This controller is cluster infrastructure.
-      # DO NOT helm upgrade it during every application deployment.
+      # DO NOT INSTALL OR UPGRADE IT HERE.
       #
-      # It is already installed and healthy in the EKS cluster.
-      # We only verify it here.
+      # It is cluster infrastructure and is already installed.
       # ------------------------------------------------------------
 
       - name: Verify AWS Load Balancer Controller
@@ -141,33 +185,41 @@ jobs:
           echo "=============================================="
 
           echo "=== Helm release ==="
+
           helm status aws-load-balancer-controller \
             -n kube-system
 
           echo "=== Controller deployment ==="
+
           kubectl get deployment aws-load-balancer-controller \
             -n kube-system
 
           echo "=== Controller pods ==="
+
           kubectl get pods \
             -n kube-system \
             -l app.kubernetes.io/name=aws-load-balancer-controller
 
           echo "=== Waiting for controller ==="
-          kubectl rollout status deployment/aws-load-balancer-controller \
+
+          kubectl rollout status \
+            deployment/aws-load-balancer-controller \
             -n kube-system \
             --timeout=2m
 
           echo "=== Controller ServiceAccount ==="
+
           kubectl get serviceaccount aws-load-balancer-controller \
             -n kube-system
 
           echo "=== Controller arguments ==="
+
           kubectl get deployment aws-load-balancer-controller \
             -n kube-system \
             -o jsonpath='{.spec.template.spec.containers[0].args}'
 
           echo
+
           echo "AWS Load Balancer Controller is READY."
 
       # ------------------------------------------------------------
@@ -218,15 +270,10 @@ jobs:
           sed -i "s|YOUR-RDS-ENDPOINT|${{ secrets.RDS_ENDPOINT }}|g" k8s/*.yaml
 
           kubectl apply -f k8s/namespace.yaml
-
           kubectl apply -f k8s/serviceaccount.yaml
-
           kubectl apply -f k8s/backend-deployment.yaml
-
           kubectl apply -f k8s/frontend-deployment.yaml
-
           kubectl apply -f k8s/cert-manager.yaml
-
           kubectl apply -f k8s/ingress.yaml
 
           kubectl set image deployment/backend \
