@@ -1,7 +1,7 @@
 name: Build and Deploy Quiz App
 
 on:
-  push: { branches: [main] }
+  push: { branches: [latefa-branch] }
   workflow_dispatch:
 
 permissions:
