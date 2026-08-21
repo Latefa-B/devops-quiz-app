@@ -87,6 +87,18 @@ jobs:
             --create-namespace \
             --set installCRDs=true \
             --wait --timeout=5m
+          echo "=== Helm values actually applied ==="
+          helm get values aws-load-balancer-controller \
+            -n kube-system
+
+          echo "=== Controller status ==="
+          kubectl get pods \
+            -n kube-system \
+            -l app.kubernetes.io/name=aws-load-balancer-controller
+
+          echo "=== Controller deployment ==="
+          kubectl get deployment aws-load-balancer-controller \
+            -n kube-system
 
       - name: Deploy Kubernetes manifests
         env:
